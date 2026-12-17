@@ -26,7 +26,36 @@ def validate_tool_call(name: str, args: dict) -> None:
     exactly 8 digits (the message must say what was received, e.g. "order_id must be 8 digits; got 6");
     amount is not a number above zero. Return None when the call is valid.
     """
-    raise NotImplementedError("Exercise 1: implement validate_tool_call()")
+    if name not in CONTRACTS:
+        raise ToolError(f"unknown tool: {name}")
+
+    if not isinstance(args, dict):
+        raise ToolError(f"arguments for {name} must be a dict")
+
+    contract = CONTRACTS[name]
+    for arg_name in contract["args"]:
+        if arg_name not in args:
+            raise ToolError(f"missing required argument: {arg_name}")
+
+    if "order_id" in args:
+        order_id = args["order_id"]
+        if not isinstance(order_id, str):
+            raise ToolError(f"order_id must be 8 digits; got {order_id!r}")
+        if re.fullmatch(r"[0-9]{8}", order_id) is None:
+            raise ToolError(f"order_id must be 8 digits; got {order_id!r} ({len(order_id)} chars)")
+
+    if "amount" in args:
+        amount = args["amount"]
+        if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+            raise ToolError(f"amount must be a number above zero; got {amount!r}")
+        if amount <= 0 or amount != amount or amount in (float("inf"), float("-inf")):
+            raise ToolError(f"amount must be a number above zero; got {amount!r}")
+
+    for arg_name in ("idempotency_key", "approval_id"):
+        if arg_name in args and not isinstance(args[arg_name], str):
+            raise ToolError(f"{arg_name} must be a str; got {args[arg_name]!r}")
+
+    return None
 
 
 def get_order_status(system: OrdersSystem, order_id: str) -> dict:
@@ -49,4 +78,21 @@ def execute_refund(system: OrdersSystem, store: dict, order_id: str, amount: int
     The store survives a retry, so a timed-out call that already succeeded is never repeated.
     Approval is checked by approve_and_execute() in approvals.py, not here.
     """
-    raise NotImplementedError("Exercise 2: implement execute_refund()")
+    validate_tool_call("execute_refund", {
+        "order_id": order_id,
+        "amount": amount,
+        "idempotency_key": idempotency_key,
+        "approval_id": approval_id,
+    })
+
+    if idempotency_key in store:
+        stored_result = store[idempotency_key]
+        if stored_result.get("order_id") != order_id or stored_result.get("amount") != amount:
+            raise ToolError(
+                f"idempotency_key {idempotency_key!r} was reused for a different refund"
+            )
+        return stored_result
+
+    result = system.refund(order_id, amount)
+    store[idempotency_key] = result
+    return result

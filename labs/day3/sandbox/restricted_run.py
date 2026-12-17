@@ -34,14 +34,35 @@ REPO = Path(__file__).resolve().parents[3]
 BOOT = r'''
 import os, sys
 _code_path, _work = sys.argv[1], sys.argv[2]
+_parent_roots = tuple(sys.argv[3:])
 with open(_code_path, encoding="utf-8") as _f:
     _src = _f.read()
 _norm = lambda p: os.path.normcase(os.path.abspath(p))
 _WORK = _norm(os.path.realpath(_work)) + os.sep
-# Python's own libraries: the install folders plus every folder on the import path at start-up
+_WORKS = (_WORK, _norm(os.path.abspath(_work)) + os.sep)
+# Python's own libraries: interpreter roots, sysconfig directories, and every import path at start-up.
 # (-I keeps out the current folder, PYTHONPATH and user site-packages, so none of the repo is in it).
+try:
+    import sysconfig
+    _PYTHON_DIRS = tuple(sysconfig.get_paths().values())
+except Exception:
+    _PYTHON_DIRS = ()
+_BASE_EXECUTABLE = getattr(sys, "_base_executable", None)
 _READ = tuple({_norm(os.path.realpath(p)) + os.sep for p in
-               (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix, *sys.path) if p})
+               (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix,
+                os.path.dirname(os.__file__),
+                os.path.dirname(_BASE_EXECUTABLE) if _BASE_EXECUTABLE else None,
+                os.path.dirname(sys.executable), *_PYTHON_DIRS, *_parent_roots, *sys.path) if p})
+try:
+    import re
+    _READ_LIST = list(_READ)
+    for _root in tuple(_READ):
+        _alias = re.sub(r"(cpython-\d+\.\d+)\.\d+(-[^\\/]+)", r"\1\2", _root)
+        if _alias != _root:
+            _READ_LIST.append(_alias)
+    _READ = tuple(_READ_LIST)
+except Exception:
+    pass
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
 _BLOCK_ALWAYS = ("socket.", "subprocess.Popen", "os.system", "os.exec", "os.spawn", "os.posix_spawn",
                  "os.fork", "os.forkpty", "os.startfile", "os.kill", "ctypes.", "winreg.",
@@ -52,6 +73,7 @@ _PATH_EVENTS = {"os.remove", "os.rename", "os.rmdir", "os.mkdir",
                 "os.chmod", "os.chown", "os.link", "os.symlink", "os.truncate", "os.utime",
                 "shutil.copyfile", "shutil.copytree", "shutil.move", "shutil.rmtree", "os.chdir"}
 _busy = [False]
+
 
 def _refuse(event, detail):
     os.write(2, ("BLOCKED\t%s\t%s\n" % (event, detail)).encode("utf-8", "replace"))
@@ -75,18 +97,18 @@ def _hook(event, args):
             path = os.fsdecode(path)
             writing = (isinstance(mode, str) and any(c in mode for c in "wax+")) or \
                       (isinstance(flags, int) and flags & _WRITE_FLAGS)
-            if _inside(path, (_WORK,)):
+            if _inside(path, _WORKS):
                 return
             if not writing and _inside(path, _READ):
                 return
             _refuse("open", path)
         if event in _LIST_EVENTS:
             for a in args:
-                if isinstance(a, (str, bytes)) and not _inside(os.fsdecode(a), (_WORK,) + _READ):
+                if isinstance(a, (str, bytes)) and not _inside(os.fsdecode(a), _WORKS + _READ):
                     _refuse(event, os.fsdecode(a))
         if event in _PATH_EVENTS:
             for a in args:
-                if isinstance(a, (str, bytes)) and not _inside(os.fsdecode(a), (_WORK,)):
+                if isinstance(a, (str, bytes)) and not _inside(os.fsdecode(a), _WORKS):
                     _refuse(event, os.fsdecode(a))
     finally:
         _busy[0] = False
@@ -167,7 +189,14 @@ def run_restricted(code: str, timeout_s: float = 5.0, memory_mb: int = 512) -> R
         # In a Windows venv, python.exe is a launcher that starts the real interpreter as a second process, which
         # the one-process job limit would block. Start the real interpreter directly (same file outside a venv).
         interpreter = getattr(sys, "_base_executable", None) or sys.executable
-        cmd = [interpreter, "-I", "-c", BOOT, str(code_path), work]
+        parent_roots = [
+            sys.prefix,
+            sys.base_prefix,
+            os.path.dirname(interpreter),
+            os.path.dirname(sys.executable),
+            os.path.dirname(os.__file__),
+        ]
+        cmd = [interpreter, "-I", "-c", BOOT, str(code_path), work, *parent_roots]
         kw = dict(cwd=work, env=_minimal_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                   text=True, encoding="utf-8", errors="replace")
         if os.name != "nt":
